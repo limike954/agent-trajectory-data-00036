@@ -215,6 +215,12 @@ public class CodeReviewService {
         } catch (Exception e) {
             log.error("Failed to handle bot command for comment #{} on PR #{} in {}/{}: {}",
                     commentId, prNumber, owner, repo, e.getMessage(), e);
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IllegalStateException("Unexpected checked exception while handling bot command '"
+                    + commentBody + "' for comment #" + commentId + " on PR #" + prNumber
+                    + " in " + owner + "/" + repo, e);
         }
     }
 
