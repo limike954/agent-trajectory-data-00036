@@ -1,0 +1,303 @@
+name: preview
+on:
+  workflow_dispatch:
+    inputs:
+      callbackUrl:
+        description: "ai-git-bot callback URL (auto-injected)"
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    container:
+      image: maven:3.9.11-eclipse-temurin-21
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      FALLBACK_CALLBACK_URL: ${{ vars.CALLBACK_URL }}
+    steps:
+      - name: Install workflow tools
+        run: |
+          if command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v ssh >/dev/null 2>&1 && command -v scp >/dev/null 2>&1; then
+            echo "Workflow tools already installed"
+            exit 0
+          fi
+
+          APT_GET="apt-get"
+          if command -v sudo >/dev/null 2>&1; then
+            APT_GET="sudo apt-get"
+          fi
+
+          $APT_GET update
+          $APT_GET install -y curl git openssh-client
+      - name: Checkout repository
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          TOKEN: ${{ github.token }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          if [ -f pom.xml ] && [ -d .git ]; then
+            echo "Repository already present in workspace"
+            git status --short || true
+            exit 0
+          fi
+
+          if [ ! -d .git ]; then
+            git init
+          fi
+
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "$REPO_URL"
+
+          REF_SHA="$DEFAULT_SHA"
+
+          if [ -n "$TOKEN" ]; then
+            AUTH_HEADER="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w 0)"
+            git -c http.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth 1 origin "$REF_SHA"
+          else
+            git fetch --depth 1 origin "$REF_SHA"
+          fi
+
+          git checkout --force --detach FETCH_HEAD
+          git reset --hard FETCH_HEAD
+      - name: Resolve deployment metadata
+        id: meta
+        env:
+          INPUT_CALLBACK_URL: ${{ inputs.callbackUrl }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          # POSIX-sh compatible (no bashisms): runs under `sh -e {0}` as well as bash.
+          mask_url() {
+            value="$1"
+            length=${#value}
+
+            if [ "$length" -eq 0 ]; then
+              printf '[empty]'
+              return
+            fi
+
+            # short strings
+            if [ "$length" -le 2 ]; then
+              printf '...'
+              return
+            fi
+
+            # dynamic prefix/suffix lengths
+            if [ "$length" -le 6 ]; then
+              prefix_len=1; suffix_len=1
+            elif [ "$length" -le 12 ]; then
+              prefix_len=2; suffix_len=2
+            elif [ "$length" -le 17 ]; then
+              prefix_len=4; suffix_len=3
+            else
+              prefix_len=11; suffix_len=3
+            fi
+
+            prefix=$(printf '%s' "$value" | cut -c1-"$prefix_len")
+            suffix_start=$((length - suffix_len + 1))
+            suffix=$(printf '%s' "$value" | cut -c"$suffix_start"-)
+            printf '%s...%s' "$prefix" "$suffix"
+          }
+
+          CALLBACK_URL="$INPUT_CALLBACK_URL"
+          if [ -z "$CALLBACK_URL" ]; then
+            CALLBACK_URL="$FALLBACK_CALLBACK_URL"
+          fi
+
+          SLOT="$RUN_NUMBER"
+          NUMERIC_SOURCE="$RUN_NUMBER"
+          PORT=$((20000 + (NUMERIC_SOURCE % 1000)))
+          REMOTE_DIR="preview/tasklist-${SLOT}"
+          PREVIEW_URL="http://${DEPLOY_HOST}:${PORT}"
+          MASKED_PREVIEW_URL="$(mask_url "$PREVIEW_URL")"
+          MASKED_CALLBACK_URL="$(mask_url "$CALLBACK_URL")"
+
+          echo "Resolved deployment metadata:"
+          echo "  slot=$SLOT"
+          echo "  port=$PORT"
+          echo "  remote_dir=$REMOTE_DIR"
+          echo "  preview_url=$MASKED_PREVIEW_URL"
+          echo "  callback_url=$MASKED_CALLBACK_URL"
+
+          {
+            echo "callback_url=$CALLBACK_URL"
+            echo "masked_callback_url=$MASKED_CALLBACK_URL"
+            echo "slot=$SLOT"
+            echo "port=$PORT"
+            echo "remote_dir=$REMOTE_DIR"
+            echo "preview_url=$PREVIEW_URL"
+            echo "masked_preview_url=$MASKED_PREVIEW_URL"
+          } | tee -a "$GITHUB_OUTPUT" >/dev/null
+      - name: Build application
+        run: mvn -B clean verify
+      - name: Locate artifact
+        id: artifact
+        run: |
+          ARTIFACT_PATH="$(find target -maxdepth 1 -type f -name '*.jar' ! -name '*original.jar' | head -n 1)"
+          if [ -z "$ARTIFACT_PATH" ]; then
+            echo "No deployable JAR artifact found in target/." >&2
+            exit 1
+          fi
+
+          ARTIFACT_NAME="$(basename "$ARTIFACT_PATH")"
+          echo "Deployable artifact found: $ARTIFACT_PATH"
+
+          {
+            echo "path=$ARTIFACT_PATH"
+            echo "name=$ARTIFACT_NAME"
+          } | tee -a "$GITHUB_OUTPUT" >/dev/null
+      - name: Deploy artifact
+        id: deploy
+        env:
+          REMOTE_DIR: ${{ steps.meta.outputs.remote_dir }}
+          REMOTE_PORT: ${{ steps.meta.outputs.port }}
+          PREVIEW_URL: ${{ steps.meta.outputs.preview_url }}
+          MASKED_PREVIEW_URL: ${{ steps.meta.outputs.masked_preview_url }}
+          ARTIFACT_PATH: ${{ steps.artifact.outputs.path }}
+          ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
+        run: |
+          if [ -z "$DEPLOY_USER" ] || [ -z "$SSH_PRIVATE_KEY" ]; then
+            echo "Set repository variable DEPLOY_USER and secret SSH_PRIVATE_KEY before running this workflow." >&2
+            exit 1
+          fi
+
+          SSH_DIR="$HOME/.ssh"
+          mkdir -p "$SSH_DIR"
+          chmod 700 "$SSH_DIR"
+          SSH_KEY_FILE="$SSH_DIR/deploy_key"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_FILE"
+          chmod 600 "$SSH_KEY_FILE"
+          # Ensure key ends with newline (OpenSSH requirement)
+          if [ -n "$(tail -c1 "$SSH_KEY_FILE")" ]; then
+            printf '\n' >> "$SSH_KEY_FILE"
+          fi
+
+          SSH_OPTS="-i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes"
+
+          echo "Starting deploy to $DEPLOY_HOST"
+          echo "  remote_dir=$REMOTE_DIR"
+          echo "  artifact=$ARTIFACT_NAME"
+          echo "  port=$REMOTE_PORT"
+
+          # --- Idempotency / state reset ----------------------------------
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" "
+            set -eu
+
+            # 1. Stop any previous instance on this slot and free the port.
+            if [ -f '$REMOTE_DIR/app.pid' ]; then
+              OLD_PID=\$(cat '$REMOTE_DIR/app.pid' 2>/dev/null || echo '')
+              if [ -n \"\$OLD_PID\" ] && kill -0 \"\$OLD_PID\" 2>/dev/null; then
+                echo \"Stopping previous instance PID=\$OLD_PID on slot $SLOT\"
+                kill \"\$OLD_PID\" 2>/dev/null || true
+                for i in 1 2 3 4 5 6 7 8 9 10; do
+                  kill -0 \"\$OLD_PID\" 2>/dev/null || break
+                  sleep 1
+                done
+                kill -9 \"\$OLD_PID\" 2>/dev/null || true
+              fi
+            fi
+
+            # 2. Wipe the slot directory entirely — no stale jars, no stale
+            #    H2 *.mv.db, no stale app.log, no stale anything.
+            rm -rf '$REMOTE_DIR'
+            mkdir -p '$REMOTE_DIR'
+
+            # 3. Best-effort garbage collection of preview slots older than
+            #    24h to reclaim disk + ports. Errors are swallowed because
+            #    this must never break a deploy.
+            (
+              find preview -mindepth 1 -maxdepth 1 -type d -name 'tasklist-*' -mtime +1 2>/dev/null |
+                while IFS= read -r d; do
+                  if [ -f \"\$d/app.pid\" ]; then
+                    OLD=\$(cat \"\$d/app.pid\" 2>/dev/null || echo '')
+                    [ -n \"\$OLD\" ] && kill \"\$OLD\" 2>/dev/null || true
+                  fi
+                  rm -rf \"\$d\"
+                done
+            ) || true
+          "
+
+          scp $SSH_OPTS "$ARTIFACT_PATH" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_DIR/$ARTIFACT_NAME"
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" "
+            set -eu
+            command -v java >/dev/null 2>&1 || {
+              echo 'Java is not installed on the target server.' >&2
+              exit 1
+            }
+            cd '$REMOTE_DIR'
+            # The JVM is started with a deterministic, ephemeral configuration:
+            #   * H2 in-memory database — no on-disk *.mv.db, fresh schema on every
+            #     boot (Flyway re-runs all migrations from scratch).
+            #   * Auto-login enabled with a fixed admin/admin pair — every browser
+            #     context is auto-authenticated on its first request, regardless
+            #     of cookies (or absence thereof).
+            #   * Deterministic encryption key — bot integrations created mid-test
+            #     can be decrypted reproducibly across JVM restarts within the
+            #     same slot.
+            nohup java -jar '$ARTIFACT_NAME' \
+              --server.port='$REMOTE_PORT' \
+              --spring.datasource.url='jdbc:h2:mem:preview-$SLOT;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE;MODE=LEGACY' \
+              --spring.datasource.username=sa \
+              --spring.datasource.password= \
+              --spring.jpa.hibernate.ddl-auto=validate \
+              --spring.flyway.enabled=true \
+              --spring.flyway.clean-disabled=false \
+              --app.encryption-key='preview-deterministic-key-do-not-use-in-prod' \
+              --giteabot.security.auto-login.enabled=true \
+              --giteabot.security.auto-login.username=admin \
+              --giteabot.security.auto-login.password=admin \
+              > app.log 2>&1 &
+            echo \$! > app.pid
+
+            # Readiness probe: wait up to 60s for actuator/health to return 200,
+            # rather than a fixed 10s sleep. This catches slow JVM warmups on
+            # cold hosts and surfaces startup failures with the real log tail.
+            READY=0
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 \
+                     16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+              if ! kill -0 \$(cat app.pid) 2>/dev/null; then
+                echo 'Remote application died during startup.' >&2
+                tail -n 200 app.log >&2 || true
+                exit 1
+              fi
+              if curl -fsS \"http://127.0.0.1:$REMOTE_PORT/actuator/health\" >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+              sleep 2
+            done
+            if [ \"\$READY\" != \"1\" ]; then
+              echo 'Remote application failed readiness probe within 60s.' >&2
+              tail -n 200 app.log >&2 || true
+              exit 1
+            fi
+            echo 'Application is ready and healthy.'
+          "
+
+          echo "Deploy finished successfully: $MASKED_PREVIEW_URL"
+          echo "preview_url=$PREVIEW_URL" | tee -a "$GITHUB_OUTPUT" >/dev/null
+      - name: Notify bot
+        if: always()
+        env:
+          CALLBACK_URL:  ${{ inputs.callbackUrl }}
+          PREVIEW_URL: ${{ steps.meta.outputs.preview_url }}
+          MASKED_PREVIEW_URL: ${{ steps.meta.outputs.masked_preview_url }}
+          MASKED_CALLBACK_URL: ${{ steps.meta.outputs.masked_callback_url }}
+          STATUS: ${{ job.status == 'success' && 'READY' || 'FAILED' }}
+        run: |
+          if [ -z "$CALLBACK_URL" ]; then
+            echo "Skipping callback because no callback URL was provided."
+            exit 0
+          fi
+
+          STATUS=READY
+          [ "${{ job.status }}" != "success" ] && STATUS=FAILED
+          echo "Sending callback to $MASKED_CALLBACK_URL with status=$STATUS and preview_url=$MASKED_PREVIEW_URL"
+          curl -fsS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"$STATUS\",\"previewUrl\":\"$PREVIEW_URL\"}"
